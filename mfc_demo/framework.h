@@ -13,3 +13,8 @@
 #include <malloc.h>
 #include <memory.h>
 #include <tchar.h>
+#include <vector>
+#include <map>
+
+// 多媒体库
+#pragma comment(lib, "winmm.lib")
