@@ -5,6 +5,7 @@
 #include "mfc_demo.h"
 
 #define MAX_LOADSTRING 100
+#define PI 3.14159265358979323846
 
 // 全局变量:
 HINSTANCE hInst;                                // 当前实例
@@ -19,14 +20,24 @@ struct PianoKey {
     RECT rect;
     BOOL isPressed;
     int noteIndex;
+    DWORD pressStartTime;
+    HWAVEOUT hWaveOut;
+    WAVEHDR waveHdr;
+    short* audioBuffer;
+    int bufferSize;
+    BOOL isPlaying;
+    HANDLE hPlayThread;
+    DWORD playThreadId;
+    BOOL stopRequested;
 };
 
 std::vector<PianoKey> g_pianoKeys;
-std::vector<std::pair<int, DWORD>> g_recordedNotes; // 音符索引和时间戳
+std::vector<RecordedNote> g_recordedNotes;
 BOOL g_isRecording = FALSE;
 BOOL g_isPlayingBack = FALSE;
 DWORD g_recordStartTime = 0;
 HWND g_hWndMain = NULL;
+WAVEFORMATEX g_waveFormat;
 
 // 菜单命令ID
 #define IDM_PLAYBACK    32771
@@ -44,12 +55,16 @@ void InitPianoKeys();
 void DrawPianoKeys(HDC hdc, HWND hWnd);
 int FindKeyByChar(TCHAR keyChar);
 int FindKeyByPoint(int x, int y);
-void PlayNote(int keyIndex);
+void StartNote(int keyIndex);
+void StopNote(int keyIndex);
 void StartRecording();
 void StopRecording();
 void Playback();
 void Restart();
 DWORD GetCurrentTimeMs();
+short* GenerateSineWave(int frequency, int durationMs, int* outBufferSize);
+DWORD WINAPI PlayNoteThread(LPVOID lpParam);
+void CleanupAudio(PianoKey* pKey);
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
                      _In_opt_ HINSTANCE hPrevInstance,
@@ -59,7 +74,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     UNREFERENCED_PARAMETER(hPrevInstance);
     UNREFERENCED_PARAMETER(lpCmdLine);
 
-    // TODO: 在此处放置代码。
+    // 初始化音频格式
+    g_waveFormat.wFormatTag = WAVE_FORMAT_PCM;
+    g_waveFormat.nChannels = CHANNELS;
+    g_waveFormat.nSamplesPerSec = SAMPLE_RATE;
+    g_waveFormat.wBitsPerSample = BITS_PER_SAMPLE;
+    g_waveFormat.nBlockAlign = (g_waveFormat.nChannels * g_waveFormat.wBitsPerSample) / 8;
+    g_waveFormat.nAvgBytesPerSec = g_waveFormat.nSamplesPerSec * g_waveFormat.nBlockAlign;
+    g_waveFormat.cbSize = 0;
 
     // 初始化全局字符串
     LoadStringW(hInstance, IDS_APP_TITLE, szTitle, MAX_LOADSTRING);
@@ -84,6 +106,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
+    }
+
+    // 清理所有音频资源
+    for (size_t i = 0; i < g_pianoKeys.size(); i++)
+    {
+        CleanupAudio(&g_pianoKeys[i]);
     }
 
     return (int) msg.wParam;
@@ -234,7 +262,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             if (keyIndex != -1 && !g_pianoKeys[keyIndex].isPressed)
             {
                 g_pianoKeys[keyIndex].isPressed = TRUE;
-                PlayNote(keyIndex);
+                g_pianoKeys[keyIndex].pressStartTime = GetCurrentTimeMs();
+                StartNote(keyIndex);
                 InvalidateRect(hWnd, NULL, FALSE);
             }
         }
@@ -243,9 +272,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         {
             TCHAR keyChar = (TCHAR)wParam;
             int keyIndex = FindKeyByChar(keyChar);
-            if (keyIndex != -1)
+            if (keyIndex != -1 && g_pianoKeys[keyIndex].isPressed)
             {
                 g_pianoKeys[keyIndex].isPressed = FALSE;
+                StopNote(keyIndex);
                 InvalidateRect(hWnd, NULL, FALSE);
             }
         }
@@ -260,7 +290,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             if (keyIndex != -1 && !g_pianoKeys[keyIndex].isPressed)
             {
                 g_pianoKeys[keyIndex].isPressed = TRUE;
-                PlayNote(keyIndex);
+                g_pianoKeys[keyIndex].pressStartTime = GetCurrentTimeMs();
+                StartNote(keyIndex);
                 InvalidateRect(hWnd, NULL, FALSE);
             }
         }
@@ -272,6 +303,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                 if (g_pianoKeys[i].isPressed)
                 {
                     g_pianoKeys[i].isPressed = FALSE;
+                    StopNote((int)i);
                 }
             }
             InvalidateRect(hWnd, NULL, FALSE);
@@ -293,12 +325,17 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
                         if (!g_pianoKeys[i].isPressed && !g_isPlayingBack)
                         {
                             g_pianoKeys[i].isPressed = TRUE;
-                            PlayNote((int)i);
+                            g_pianoKeys[i].pressStartTime = GetCurrentTimeMs();
+                            StartNote((int)i);
                         }
                     }
                     else
                     {
-                        g_pianoKeys[i].isPressed = FALSE;
+                        if (g_pianoKeys[i].isPressed)
+                        {
+                            g_pianoKeys[i].isPressed = FALSE;
+                            StopNote((int)i);
+                        }
                     }
                 }
                 InvalidateRect(hWnd, NULL, FALSE);
@@ -355,17 +392,17 @@ void InitPianoKeys()
     // C4=261.63, D4=293.66, E4=329.63, F4=349.23, G4=392.00, A4=440.00, B4=493.88
     // C5=523.25, D5=587.33, E5=659.25, F5=698.46
     g_pianoKeys = {
-        { _T('a'), 262, {0, 0, 0, 0}, FALSE, 0 },   // C4
-        { _T('s'), 294, {0, 0, 0, 0}, FALSE, 1 },   // D4
-        { _T('d'), 330, {0, 0, 0, 0}, FALSE, 2 },   // E4
-        { _T('f'), 349, {0, 0, 0, 0}, FALSE, 3 },   // F4
-        { _T('g'), 392, {0, 0, 0, 0}, FALSE, 4 },   // G4
-        { _T('h'), 440, {0, 0, 0, 0}, FALSE, 5 },   // A4
-        { _T('j'), 494, {0, 0, 0, 0}, FALSE, 6 },   // B4
-        { _T('k'), 523, {0, 0, 0, 0}, FALSE, 7 },   // C5
-        { _T('l'), 587, {0, 0, 0, 0}, FALSE, 8 },   // D5
-        { _T(';'), 659, {0, 0, 0, 0}, FALSE, 9 },   // E5
-        { _T('\''), 698, {0, 0, 0, 0}, FALSE, 10 }  // F5
+        { _T('a'), 262, {0, 0, 0, 0}, FALSE, 0, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // C4
+        { _T('s'), 294, {0, 0, 0, 0}, FALSE, 1, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // D4
+        { _T('d'), 330, {0, 0, 0, 0}, FALSE, 2, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // E4
+        { _T('f'), 349, {0, 0, 0, 0}, FALSE, 3, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // F4
+        { _T('g'), 392, {0, 0, 0, 0}, FALSE, 4, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // G4
+        { _T('h'), 440, {0, 0, 0, 0}, FALSE, 5, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // A4
+        { _T('j'), 494, {0, 0, 0, 0}, FALSE, 6, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // B4
+        { _T('k'), 523, {0, 0, 0, 0}, FALSE, 7, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // C5
+        { _T('l'), 587, {0, 0, 0, 0}, FALSE, 8, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // D5
+        { _T(';'), 659, {0, 0, 0, 0}, FALSE, 9, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE },   // E5
+        { _T('\''), 698, {0, 0, 0, 0}, FALSE, 10, 0, NULL, {0}, NULL, 0, FALSE, NULL, 0, FALSE }  // F5
     };
 }
 
@@ -541,23 +578,239 @@ int FindKeyByPoint(int x, int y)
     return -1;
 }
 
-// 播放音符
-void PlayNote(int keyIndex)
+// 生成正弦波音频数据
+short* GenerateSineWave(int frequency, int durationMs, int* outBufferSize)
+{
+    int numSamples = (SAMPLE_RATE * durationMs) / 1000;
+    int bufferSize = numSamples * sizeof(short);
+    short* buffer = (short*)malloc(bufferSize);
+    
+    if (buffer == NULL)
+    {
+        *outBufferSize = 0;
+        return NULL;
+    }
+    
+    double phase = 0.0;
+    double phaseIncrement = (2.0 * PI * frequency) / SAMPLE_RATE;
+    
+    // 简单的包络处理：攻击和释放
+    int attackSamples = numSamples / 10;  // 10% 的时间用于攻击
+    int releaseSamples = numSamples / 10; // 10% 的时间用于释放
+    
+    for (int i = 0; i < numSamples; i++)
+    {
+        double amplitude = 0.8; // 80% 的音量
+        
+        // 攻击阶段
+        if (i < attackSamples)
+        {
+            amplitude *= (double)i / attackSamples;
+        }
+        // 释放阶段
+        else if (i > numSamples - releaseSamples)
+        {
+            amplitude *= (double)(numSamples - i) / releaseSamples;
+        }
+        
+        buffer[i] = (short)(amplitude * 32767.0 * sin(phase));
+        phase += phaseIncrement;
+        
+        // 保持相位在 0 到 2PI 之间
+        if (phase > 2.0 * PI)
+        {
+            phase -= 2.0 * PI;
+        }
+    }
+    
+    *outBufferSize = bufferSize;
+    return buffer;
+}
+
+// 播放音符线程
+DWORD WINAPI PlayNoteThread(LPVOID lpParam)
+{
+    PianoKey* pKey = (PianoKey*)lpParam;
+    if (pKey == NULL) return 1;
+    
+    MMRESULT result;
+    
+    // 打开音频设备
+    result = waveOutOpen(&pKey->hWaveOut, WAVE_MAPPER, &g_waveFormat, 0, 0, CALLBACK_NULL);
+    if (result != MMSYSERR_NOERROR)
+    {
+        return 1;
+    }
+    
+    int chunkDuration = 50; // 每个音频块 50ms
+    int chunkSamples = (SAMPLE_RATE * chunkDuration) / 1000;
+    int chunkSize = chunkSamples * sizeof(short);
+    double phase = 0.0;
+    double phaseIncrement = (2.0 * PI * pKey->frequency) / SAMPLE_RATE;
+    
+    while (!pKey->stopRequested)
+    {
+        // 生成音频数据块
+        short* chunkBuffer = (short*)malloc(chunkSize);
+        if (chunkBuffer == NULL) break;
+        
+        for (int i = 0; i < chunkSamples; i++)
+        {
+            double amplitude = 0.6; // 60% 的音量
+            chunkBuffer[i] = (short)(amplitude * 32767.0 * sin(phase));
+            phase += phaseIncrement;
+            
+            if (phase > 2.0 * PI)
+            {
+                phase -= 2.0 * PI;
+            }
+        }
+        
+        // 准备音频头
+        WAVEHDR* pWaveHdr = (WAVEHDR*)malloc(sizeof(WAVEHDR));
+        if (pWaveHdr == NULL)
+        {
+            free(chunkBuffer);
+            break;
+        }
+        
+        ZeroMemory(pWaveHdr, sizeof(WAVEHDR));
+        pWaveHdr->lpData = (LPSTR)chunkBuffer;
+        pWaveHdr->dwBufferLength = chunkSize;
+        pWaveHdr->dwUser = (DWORD_PTR)chunkBuffer;
+        
+        result = waveOutPrepareHeader(pKey->hWaveOut, pWaveHdr, sizeof(WAVEHDR));
+        if (result != MMSYSERR_NOERROR)
+        {
+            free(pWaveHdr);
+            free(chunkBuffer);
+            break;
+        }
+        
+        // 写入音频数据
+        result = waveOutWrite(pKey->hWaveOut, pWaveHdr, sizeof(WAVEHdr));
+        if (result != MMSYSERR_NOERROR)
+        {
+            waveOutUnprepareHeader(pKey->hWaveOut, pWaveHdr, sizeof(WAVEHDR));
+            free(pWaveHdr);
+            free(chunkBuffer);
+            break;
+        }
+        
+        // 等待音频块播放完成
+        while (!(pWaveHdr->dwFlags & WHDR_DONE) && !pKey->stopRequested)
+        {
+            Sleep(5);
+        }
+        
+        // 清理
+        waveOutUnprepareHeader(pKey->hWaveOut, pWaveHdr, sizeof(WAVEHDR));
+        free(pWaveHdr->lpData);
+        free(pWaveHdr);
+    }
+    
+    // 关闭音频设备
+    if (pKey->hWaveOut != NULL)
+    {
+        waveOutReset(pKey->hWaveOut);
+        waveOutClose(pKey->hWaveOut);
+        pKey->hWaveOut = NULL;
+    }
+    
+    pKey->isPlaying = FALSE;
+    return 0;
+}
+
+// 清理音频资源
+void CleanupAudio(PianoKey* pKey)
+{
+    if (pKey == NULL) return;
+    
+    pKey->stopRequested = TRUE;
+    
+    if (pKey->hPlayThread != NULL)
+    {
+        WaitForSingleObject(pKey->hPlayThread, INFINITE);
+        CloseHandle(pKey->hPlayThread);
+        pKey->hPlayThread = NULL;
+    }
+    
+    if (pKey->hWaveOut != NULL)
+    {
+        waveOutReset(pKey->hWaveOut);
+        waveOutClose(pKey->hWaveOut);
+        pKey->hWaveOut = NULL;
+    }
+    
+    if (pKey->audioBuffer != NULL)
+    {
+        free(pKey->audioBuffer);
+        pKey->audioBuffer = NULL;
+    }
+}
+
+// 开始播放音符
+void StartNote(int keyIndex)
 {
     if (keyIndex < 0 || keyIndex >= (int)g_pianoKeys.size()) return;
     
-    int frequency = g_pianoKeys[keyIndex].frequency;
-    int duration = 300; // 音符持续时间（毫秒）
+    PianoKey* pKey = &g_pianoKeys[keyIndex];
     
-    // 使用Beep函数播放声音
-    Beep(frequency, duration);
+    // 如果已经在播放，先停止
+    if (pKey->isPlaying)
+    {
+        StopNote(keyIndex);
+    }
+    
+    pKey->stopRequested = FALSE;
+    pKey->isPlaying = TRUE;
+    
+    // 创建播放线程
+    pKey->hPlayThread = CreateThread(NULL, 0, PlayNoteThread, pKey, 0, &pKey->playThreadId);
+    if (pKey->hPlayThread == NULL)
+    {
+        pKey->isPlaying = FALSE;
+        pKey->stopRequested = FALSE;
+    }
+}
+
+// 停止播放音符
+void StopNote(int keyIndex)
+{
+    if (keyIndex < 0 || keyIndex >= (int)g_pianoKeys.size()) return;
+    
+    PianoKey* pKey = &g_pianoKeys[keyIndex];
+    
+    if (pKey->isPlaying)
+    {
+        pKey->stopRequested = TRUE;
+        
+        // 等待线程结束
+        if (pKey->hPlayThread != NULL)
+        {
+            WaitForSingleObject(pKey->hPlayThread, 100);
+            CloseHandle(pKey->hPlayThread);
+            pKey->hPlayThread = NULL;
+        }
+    }
     
     // 录音
-    if (g_isRecording)
+    if (g_isRecording && pKey->pressStartTime > 0)
     {
         DWORD currentTime = GetCurrentTimeMs();
-        g_recordedNotes.push_back(std::make_pair(keyIndex, currentTime - g_recordStartTime));
+        DWORD duration = currentTime - pKey->pressStartTime;
+        DWORD startTime = pKey->pressStartTime - g_recordStartTime;
+        
+        // 只有持续时间超过一定阈值才记录
+        if (duration > 30)
+        {
+            g_recordedNotes.push_back(RecordedNote(keyIndex, startTime, duration));
+        }
+        pKey->pressStartTime = 0;
     }
+    
+    pKey->isPlaying = FALSE;
+    pKey->stopRequested = FALSE;
 }
 
 // 开始录音
@@ -566,6 +819,12 @@ void StartRecording()
     g_isRecording = TRUE;
     g_recordStartTime = GetCurrentTimeMs();
     g_recordedNotes.clear();
+    
+    // 重置所有按键的开始时间
+    for (size_t i = 0; i < g_pianoKeys.size(); i++)
+    {
+        g_pianoKeys[i].pressStartTime = 0;
+    }
     
     if (g_hWndMain)
     {
@@ -577,6 +836,22 @@ void StartRecording()
 void StopRecording()
 {
     g_isRecording = FALSE;
+    
+    // 检查是否有按键还在按下状态，结束它们
+    for (size_t i = 0; i < g_pianoKeys.size(); i++)
+    {
+        if (g_pianoKeys[i].isPressed && g_pianoKeys[i].pressStartTime > 0)
+        {
+            DWORD currentTime = GetCurrentTimeMs();
+            DWORD duration = currentTime - g_pianoKeys[i].pressStartTime;
+            DWORD startTime = g_pianoKeys[i].pressStartTime - g_recordStartTime;
+            
+            if (duration > 30)
+            {
+                g_recordedNotes.push_back(RecordedNote((int)i, startTime, duration));
+            }
+        }
+    }
     
     if (g_hWndMain)
     {
@@ -591,48 +866,92 @@ DWORD WINAPI PlaybackThread(LPVOID lpParam)
     
     g_isPlayingBack = TRUE;
     
-    // 按时间排序
-    std::vector<std::pair<int, DWORD>> sortedNotes = g_recordedNotes;
+    // 按开始时间排序
+    std::vector<RecordedNote> sortedNotes = g_recordedNotes;
     std::sort(sortedNotes.begin(), sortedNotes.end(), 
-        [](const std::pair<int, DWORD>& a, const std::pair<int, DWORD>& b) {
-            return a.second < b.second;
+        [](const RecordedNote& a, const RecordedNote& b) {
+            return a.startTime < b.startTime;
         });
     
     DWORD startTime = GetCurrentTimeMs();
-    size_t currentNoteIndex = 0;
+    std::vector<std::pair<int, DWORD>> activeNotes; // keyIndex 和开始时间
     
-    while (currentNoteIndex < sortedNotes.size() && g_isPlayingBack)
+    while (g_isPlayingBack)
     {
         DWORD currentTime = GetCurrentTimeMs() - startTime;
         
-        // 检查是否需要播放下一个音符
-        while (currentNoteIndex < sortedNotes.size() && 
-               sortedNotes[currentNoteIndex].second <= currentTime)
+        // 检查是否需要播放新的音符
+        for (size_t i = 0; i < sortedNotes.size(); i++)
         {
-            int keyIndex = sortedNotes[currentNoteIndex].first;
-            
-            // 更新界面显示
-            if (g_hWndMain)
+            if (sortedNotes[i].startTime <= currentTime && sortedNotes[i].startTime + sortedNotes[i].duration > currentTime)
             {
-                // 先重置所有按键
-                for (size_t i = 0; i < g_pianoKeys.size(); i++)
+                // 检查是否已经在播放
+                BOOL isActive = FALSE;
+                for (size_t j = 0; j < activeNotes.size(); j++)
                 {
-                    g_pianoKeys[i].isPressed = FALSE;
+                    if (activeNotes[j].first == sortedNotes[i].keyIndex)
+                    {
+                        isActive = TRUE;
+                        break;
+                    }
                 }
-                // 高亮当前按键
-                g_pianoKeys[keyIndex].isPressed = TRUE;
-                InvalidateRect(g_hWndMain, NULL, FALSE);
+                
+                if (!isActive)
+                {
+                    StartNote(sortedNotes[i].keyIndex);
+                    activeNotes.push_back(std::make_pair(sortedNotes[i].keyIndex, sortedNotes[i].startTime + sortedNotes[i].duration));
+                    
+                    // 更新界面
+                    if (g_hWndMain)
+                    {
+                        g_pianoKeys[sortedNotes[i].keyIndex].isPressed = TRUE;
+                        InvalidateRect(g_hWndMain, NULL, FALSE);
+                    }
+                }
             }
-            
-            // 播放音符
-            int frequency = g_pianoKeys[keyIndex].frequency;
-            Beep(frequency, 100);
-            
-            currentNoteIndex++;
         }
         
-        // 短暂休眠
+        // 检查是否需要停止音符
+        for (int i = (int)activeNotes.size() - 1; i >= 0; i--)
+        {
+            if (activeNotes[i].second <= currentTime)
+            {
+                StopNote(activeNotes[i].first);
+                
+                // 更新界面
+                if (g_hWndMain)
+                {
+                    g_pianoKeys[activeNotes[i].first].isPressed = FALSE;
+                    InvalidateRect(g_hWndMain, NULL, FALSE);
+                }
+                
+                activeNotes.erase(activeNotes.begin() + i);
+            }
+        }
+        
+        // 检查是否所有音符都已播放完毕
+        BOOL allDone = TRUE;
+        for (size_t i = 0; i < sortedNotes.size(); i++)
+        {
+            if (sortedNotes[i].startTime + sortedNotes[i].duration > currentTime)
+            {
+                allDone = FALSE;
+                break;
+            }
+        }
+        
+        if (allDone && activeNotes.empty())
+        {
+            break;
+        }
+        
         Sleep(10);
+    }
+    
+    // 停止所有正在播放的音符
+    for (size_t i = 0; i < activeNotes.size(); i++)
+    {
+        StopNote(activeNotes[i].first);
     }
     
     // 重置所有按键状态
@@ -676,6 +995,15 @@ void Playback()
 // 重新开始
 void Restart()
 {
+    // 停止所有正在播放的音符
+    for (size_t i = 0; i < g_pianoKeys.size(); i++)
+    {
+        if (g_pianoKeys[i].isPlaying)
+        {
+            StopNote((int)i);
+        }
+    }
+    
     g_recordedNotes.clear();
     g_isRecording = FALSE;
     g_isPlayingBack = FALSE;
@@ -684,6 +1012,7 @@ void Restart()
     for (size_t i = 0; i < g_pianoKeys.size(); i++)
     {
         g_pianoKeys[i].isPressed = FALSE;
+        g_pianoKeys[i].pressStartTime = 0;
     }
     
     // 更新菜单
